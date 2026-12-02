@@ -25,13 +25,15 @@
   ],
   "scripts": {
     "start": "node src/index.js",
+    "test": "node --test test/backendTimeouts.test.mjs",
+    "test:connectivity": "node --test test/connectivity.test.mjs",
     "generate-identity": "node tools/generate-identity.js",
     "probe": "node tools/mempool-probe.js",
     "test-client": "node tools/test-client.js",
     "diagnose": "node tools/diagnose.js"
   },
   "engines": {
-    "node": ">=18.0.0"
+    "node": ">=20.19.0"
   },
   "dependencies": {
     "@bitcoinerlab/secp256k1": "^2.0.0",

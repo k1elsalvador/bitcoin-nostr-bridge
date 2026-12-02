@@ -318,7 +318,7 @@ function dumpServiceDebug(service) {
     [
       `journalctl -u ${service}  (connection/subscription history)`,
       "journalctl",
-      ["-u", service, "--no-pager", "-l", "--grep", "listening as|subscription|DOWN|UP  |shutting down|Error"],
+      ["-u", service, "--no-pager", "-l", "--grep", "listening as|subscription|DOWN|UP  |no relay connection|shutting down|Error"],
       (out) => out.split("\n").slice(-30).join("\n"),
     ],
     ["deployed commit", "git", ["-c", `safe.directory=${PROJECT_ROOT}`, "-C", PROJECT_ROOT, "log", "-1", "--format=%h %ad %s", "--date=iso"]],

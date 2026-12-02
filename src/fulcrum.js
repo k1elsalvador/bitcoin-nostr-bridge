@@ -29,17 +29,26 @@ export function scriptToScripthash(script) {
   return hash.toString("hex");
 }
 
+// Kernel keepalive probes start after this much idle time on the Fulcrum
+// socket, so a dead peer is noticed even between requests.
+const TCP_KEEPALIVE_IDLE_MS = 30000;
+
 /**
  * Minimal Electrum protocol client (newline-delimited JSON-RPC over TCP/TLS).
  * Persistent connection with lazy reconnect: a dropped socket rejects all
  * in-flight requests, and the next request re-establishes the connection.
+ * Connect and every request are bounded by requestTimeoutMs; a request that
+ * times out also drops the socket, on the assumption that a Fulcrum which
+ * has stopped answering is more likely unreachable (half-open connection
+ * after a network event) than merely slow, so the next request reconnects.
  */
 export class FulcrumClient {
-  constructor({ host, port, tls: useTls = true, tlsRejectUnauthorized = true }) {
+  constructor({ host, port, tls: useTls = true, tlsRejectUnauthorized = true, requestTimeoutMs = 30000 }) {
     this.host = host;
     this.port = port;
     this.useTls = useTls;
     this.tlsRejectUnauthorized = tlsRejectUnauthorized;
+    this.requestTimeoutMs = requestTimeoutMs;
     if (useTls && !tlsRejectUnauthorized) {
       console.warn(
         "[fulcrum] TLS certificate verification is DISABLED (fulcrum.tlsRejectUnauthorized: false) " +
@@ -50,7 +59,7 @@ export class FulcrumClient {
     this.socket = null;
     this.buffer = "";
     this.nextId = 1;
-    this.pending = new Map();
+    this.pending = new Map(); // id -> { resolve, reject, timer }
     this.connectPromise = null;
     this.busyTimer = new BusyTimer(); // wall-clock time waiting on Fulcrum, for per-request timing logs
   }
@@ -59,33 +68,55 @@ export class FulcrumClient {
     if (this.connectPromise) return this.connectPromise;
     this.connectPromise = new Promise((resolve, reject) => {
       const opts = { host: this.host, port: this.port };
+      let settled = false;
+      const settle = (err) => {
+        if (settled) return;
+        settled = true;
+        if (err) reject(err);
+        else resolve();
+      };
       const onConnect = () => {
-        socket.off("error", onError);
-        resolve();
+        socket.setTimeout(0); // the connect bound; requests have their own
+        settle();
         this.request("server.version", ["bitcoin-nostr-bridge/0.1.0", "1.4"]).catch(() => {
           // best-effort handshake; not fatal if the server skips it
         });
-      };
-      const onError = (err) => {
-        this._teardown(err);
-        reject(err);
       };
       const socket = this.useTls
         ? tls.connect({ ...opts, rejectUnauthorized: this.tlsRejectUnauthorized }, onConnect)
         : net.connect(opts, onConnect);
       socket.setEncoding("utf8");
-      socket.setKeepAlive(true);
-      socket.once("error", onError);
+      socket.setKeepAlive(true, TCP_KEEPALIVE_IDLE_MS);
+      socket.setTimeout(this.requestTimeoutMs, () => {
+        socket.destroy(new Error(`Fulcrum connect to ${this.host}:${this.port} timed out after ${this.requestTimeoutMs}ms`));
+      });
+      // Permanent listener, not a once(): an 'error' with no listener after
+      // connect (ECONNRESET, EPIPE...) would be thrown and take the whole
+      // process down.
+      socket.on("error", (err) => {
+        this._teardown(err, socket);
+        settle(err);
+      });
       socket.on("data", (chunk) => this._onData(chunk));
-      socket.on("close", () => this._teardown(new Error("Fulcrum connection closed")));
+      socket.on("close", () => {
+        this._teardown(new Error("Fulcrum connection closed"), socket);
+        settle(new Error("Fulcrum connection closed before it was established"));
+      });
       this.socket = socket;
     });
     return this.connectPromise;
   }
 
-  _teardown(err) {
-    for (const { reject } of this.pending.values()) reject(err);
+  // Only the socket currently in use may reset the client — a late 'close'
+  // from a socket already replaced must not clobber its successor.
+  _teardown(err, socket = this.socket) {
+    if (socket && socket !== this.socket) return;
+    for (const { reject, timer } of this.pending.values()) {
+      clearTimeout(timer);
+      reject(err);
+    }
     this.pending.clear();
+    this.buffer = "";
     this.socket = null;
     this.connectPromise = null;
   }
@@ -106,6 +137,7 @@ export class FulcrumClient {
       const pending = this.pending.get(msg.id);
       if (!pending) continue;
       this.pending.delete(msg.id);
+      clearTimeout(pending.timer);
       if (msg.error) {
         pending.reject(
           new Error(typeof msg.error === "string" ? msg.error : JSON.stringify(msg.error)),
@@ -117,15 +149,32 @@ export class FulcrumClient {
   }
 
   async request(method, params = []) {
-    await this.connect();
-    const id = this.nextId++;
-    const payload = JSON.stringify({ id, method, params }) + "\n";
     this.busyTimer.start();
     try {
+      // A socket destroyed by the kernel/peer whose 'close' hasn't been
+      // delivered yet must not be reused; reset now so connect() goes fresh.
+      if (this.socket?.destroyed) this._teardown(new Error("Fulcrum connection lost"), this.socket);
+      await this.connect();
+      const id = this.nextId++;
+      const payload = JSON.stringify({ id, method, params }) + "\n";
+      const socket = this.socket;
       return await new Promise((resolve, reject) => {
-        this.pending.set(id, { resolve, reject });
-        this.socket.write(payload, (err) => {
-          if (err) {
+        const timer = setTimeout(() => {
+          if (!this.pending.has(id)) return;
+          this.pending.delete(id);
+          reject(new Error(`Fulcrum ${method} timed out after ${this.requestTimeoutMs}ms`));
+          // Drop the stalled socket so the next request starts clean. Reset
+          // state synchronously (rejecting anything else pending on it)
+          // rather than waiting for the destroyed socket's asynchronous
+          // 'close' — a request issued right after must reconnect, not
+          // race onto the dead socket.
+          this._teardown(new Error("Fulcrum connection dropped after a request timeout"), socket);
+          socket.destroy();
+        }, this.requestTimeoutMs);
+        this.pending.set(id, { resolve, reject, timer });
+        socket.write(payload, (err) => {
+          if (err && this.pending.has(id)) {
+            clearTimeout(timer);
             this.pending.delete(id);
             reject(err);
           }

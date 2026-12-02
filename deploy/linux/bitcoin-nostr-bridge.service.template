@@ -7,7 +7,10 @@ Wants=network-online.target
 Type=simple
 WorkingDirectory=__PROJECT_ROOT__
 ExecStart=__NODE_BIN__ --max-old-space-size=128 src/index.js
-Restart=on-failure
+# "always", not "on-failure": the original production stall was a *clean*
+# exit (the relay client gave up and the event loop simply ran out of work),
+# which on-failure would never have restarted.
+Restart=always
 RestartSec=5
 User=__SERVICE_USER__
 StandardOutput=journal

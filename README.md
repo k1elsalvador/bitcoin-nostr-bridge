@@ -13,7 +13,9 @@ isn't specific to this fleet, if you're running into the same rate-limit problem
 
 ## Requirements
 
-- Node.js 18+ (uses global `fetch`; developed/tested on Node 24).
+- Node.js 20.19+ (the pinned `@noble/curves` in `package-lock.json` is ESM-only and needs
+  `require(esm)`; on Node 18 the bridge fails at startup with `ERR_REQUIRE_ESM`). Developed/tested
+  on Node 22 and 24.
 - A reachable Fulcrum instance (Electrum protocol, TCP or TLS).
 - A reachable Bitcoin Core node with `txindex=1`, RPC enabled.
 - No native build tools needed — every dependency is pure JS, so this runs the same on Windows
@@ -44,7 +46,14 @@ Edit `config.json` (gitignored — never commit real credentials):
   configure it. This deployment's own `config.json` explicitly sets `"open"`, a deliberate choice,
   not the default.
 - `relays` — list of relay URLs. The bridge connects, subscribes, and publishes replies across all
-  of them.
+  of them (see "Connection resilience" below for how it handles them going away).
+- `relayHealth.restartIfAllDownMinutes` — if no relay has been reachable for this long despite
+  continuous reconnect attempts, the process exits non-zero so the service supervisor restarts it
+  from a clean state. Default 15; `0` disables. `relayHealth.inactivityResetSeconds` (default 180)
+  is the backstop watchdog described below.
+- `fulcrum.requestTimeoutMs` / `bitcoinCore.requestTimeoutMs` — bound on connect and on each
+  individual backend call (default 30000). A backend that has stopped answering fails the query with
+  an `ERR` instead of hanging it until the kiosk gives up.
 - `xpub.{gapLimit,maxGapLimit,maxAddresses}` — `chain.xpub.balance`'s gap-limit scan defaults and
   safety caps. See `docs/BRIDGE-CONTRACT.md` for what each controls.
 - `batch.maxAddresses` — max addresses per `chain.address.stats.batch`/`chain.address.utxo.batch`
@@ -58,6 +67,41 @@ npm start
 
 Logs its own npub/pubkey and trust mode on startup, then listens. `Ctrl+C` (SIGINT) or SIGTERM
 shuts it down cleanly.
+
+## Connection resilience
+
+A relay connection is the one thing in this process that fails routinely — relay restarts, idle
+timeouts, and ISP/NAT blips are all normal — so the bridge owns each relay connection's lifecycle
+itself rather than trusting a library default. Per relay URL there is exactly one connection (or
+one pending reconnect timer), re-created from scratch on *any* failure:
+
+- **Keepalive pings** every 29s on every relay socket, with a 20s pong timeout, plus kernel TCP
+  keepalive. This is what catches the failure that motivated it: after an ISP outage, the router or
+  carrier NAT drops its connection state but the local socket still looks established, so without
+  a probe the bridge sits "connected" and deaf indefinitely, and nothing ever triggers a reconnect.
+  A dead path is now detected and reconnected in about a minute.
+- **Bounded connects.** Every connect attempt times out (12s at the WebSocket layer, 15s above
+  it), so a relay or middlebox that accepts TCP and never finishes the handshake is abandoned
+  instead of pinning the connection in "connecting" forever.
+- **Indefinite backoff.** Failed attempts retry at 5s, 10s, 30s, then every 60s for as long as it
+  takes. Reconnecting re-subscribes with a 5-minute lookback so queries sent while the bridge was
+  deaf still get answered if they're still fresh.
+- **Inactivity watchdog.** A socket still reported open with no frame at all (not even a pong) for
+  `relayHealth.inactivityResetSeconds` (default 180) is torn down and reconnected regardless.
+- **Last resort.** If no relay has been reachable for `relayHealth.restartIfAllDownMinutes`
+  (default 15), the process exits so systemd/NSSM/Docker restart it — all three service configs
+  restart on any exit, including a clean one.
+- **Bounded backend calls.** Fulcrum and Core calls time out (`requestTimeoutMs`, default 30s); a
+  Fulcrum request that times out also drops that socket so the next call reconnects.
+
+Every connection event is one `UP`/`DOWN` line in the log (see Monitoring). The behaviour is
+covered end to end by `test/connectivity.test.mjs` against an in-process fake relay that simulates
+a dead network path, a relay restart, a dropped subscription, an outage, and a hung handshake:
+
+```sh
+npm test                      # fast backend-timeout tests
+npm run test:connectivity     # ~5 minutes: waits out the real ping/close timers
+```
 
 ## Deployment
 
@@ -126,6 +170,16 @@ colored when attached to a terminal, plain text when redirected to a file:
 - `DROP` — an event addressed to the bridge that wasn't a valid query (wrong trust, undecryptable,
   malformed) — logged at low volume, one line, useful for diagnosing a misconfigured kiosk without
   digging through relay traffic.
+- `UP` / `DOWN` — relay connection events: `UP ... connected, subscribed` on every successful
+  (re)connect, `DOWN ... <what happened> — reconnecting in Ns (attempt N)` on every failure
+  (`connection closed`, `connect failed (...)`, `subscription closed by relay (...)`, `no traffic
+  for Ns on a socket still reported open`). A long run of `DOWN` lines with climbing attempt
+  numbers is a relay (or the network) being down, not the bridge giving up — it never does.
+
+```
+09:14:02.211 DOWN                       relay wss://relay.example connection closed — reconnecting in 5s (attempt 1)
+09:14:07.390 UP                         relay wss://relay.example connected, subscribed
+```
 
 The requester pubkey shown is truncated to 10 hex chars — enough to tell requesters apart at a
 glance without a full 64-char line.
@@ -202,7 +256,9 @@ bridge's own key. It prints a line per event:
 `--verbose` prints full decrypted envelopes. Both modes take `--config <path>`.
 
 If a query shows up as `QRY` in `watch` but never as `IN` in the bridge's own log, the bridge
-isn't receiving from that relay. If it shows `IN` with no `OK`/`ERR`, a backend call is hanging.
+isn't receiving from that relay — check the bridge log for that relay's last `UP`/`DOWN` line. If
+it shows `IN` with no `OK`/`ERR` for longer than `requestTimeoutMs`, something is wrong beyond a
+backend call hanging (those now fail with an `ERR ... timed out` line).
 
 ## Project layout
 
@@ -211,8 +267,10 @@ isn't receiving from that relay. If it shows `IN` with no `OK`/`ERR`, a backend 
   these for the gap-limit-scanned `chain.xpub.balance` method (see `docs/BRIDGE-CONTRACT.md`).
 - `src/methods/` — thin wire adapters: validate `params`, call `src/chain/*`, shape into `result`.
 - `src/fulcrum.js` / `src/bitcoinRpc.js` — protocol clients.
-- `src/bridge.js` / `src/index.js` — Nostr transport (subscribe, decrypt, dispatch, encrypt,
-  publish) and process entry point.
+- `src/bridge.js` / `src/index.js` — Nostr transport (relay connection lifecycle, subscribe,
+  decrypt, dispatch, encrypt, publish) and process entry point.
+- `test/` — `connectivity.test.mjs` (relay failure modes, against `test/helpers/fakeRelay.mjs`),
+  `backendTimeouts.test.mjs`, and the `fixtures/` used by `tools/mempool-probe.js`.
 - `src/log.js` / `src/busyTimer.js` — the live request log and its per-backend timing tracking.
 - `tools/` — `generate-identity.js` (new deployment setup) plus the two verification scripts above.
 - `deploy/windows/`, `deploy/linux/` — service install scripts for each platform (see Deployment).

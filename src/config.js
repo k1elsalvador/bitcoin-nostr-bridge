@@ -64,12 +64,30 @@ export function loadConfig(configPath = path.join(__dirname, "..", "config.json"
       port: required(cfg, "fulcrum.port"),
       tls: cfg.fulcrum?.tls ?? true,
       tlsRejectUnauthorized: cfg.fulcrum?.tlsRejectUnauthorized ?? true,
+      // Bound on connect and on each individual RPC call. A Fulcrum socket
+      // that has gone half-open otherwise hangs a query forever (IN logged,
+      // never an OK/ERR, kiosk times out) until the kernel's 2h+ keepalive
+      // notices. Individual Electrum calls normally take milliseconds.
+      requestTimeoutMs: cfg.fulcrum?.requestTimeoutMs ?? 30000,
     },
     bitcoinCore: {
       host: required(cfg, "bitcoinCore.host"),
       port: required(cfg, "bitcoinCore.port"),
       user: required(cfg, "bitcoinCore.user"),
       password: required(cfg, "bitcoinCore.password"),
+      requestTimeoutMs: cfg.bitcoinCore?.requestTimeoutMs ?? 30000,
+    },
+    relayHealth: {
+      // If no relay has been reachable for this long despite continuous
+      // reconnect attempts, the process exits non-zero so the service
+      // supervisor restarts it from a clean state. 0 disables. Deliberately
+      // long: a genuine multi-hour ISP outage just restarts the bridge every
+      // N minutes, harmlessly, while a wedged process gets unwedged.
+      restartIfAllDownMinutes: cfg.relayHealth?.restartIfAllDownMinutes ?? 15,
+      // A relay socket still reported open with no traffic at all (not even
+      // a pong) for this long is torn down and reconnected. Backstop behind
+      // the 29s WebSocket ping; a healthy connection never comes close.
+      inactivityResetSeconds: cfg.relayHealth?.inactivityResetSeconds ?? 180,
     },
     fee: {
       confTargets: cfg.fee?.confTargets ?? {

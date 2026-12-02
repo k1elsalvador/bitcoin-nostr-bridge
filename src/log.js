@@ -52,16 +52,15 @@ export function logDropped({ pubkey, reason }) {
   console.log(`${timestamp()} ${paint(CODES.dim, "DROP")} ${" ".repeat(21)} from ${shortHex(pubkey)} ${paint(CODES.dim, reason)}`);
 }
 
-// Only called on an actual state transition (never on the initial connect,
-// never repeated while already in that state) — see bridge.js's connection
-// watchdog. A relay hard-close is otherwise invisible: nostr-tools retries
-// silently in the background once enableReconnect is on, so without this
-// there'd be no trace in the log that anything happened at all.
-export function logConnectionChange({ url, connected }) {
+// One line per relay connection event — a successful (re)connect, or a
+// failure with what happened and when the next attempt is. Relay failures are
+// otherwise invisible: nothing else in the request log changes when the
+// bridge simply stops hearing a relay, which is exactly how a half-open
+// connection after a network outage presented in production.
+export function logConnectionChange({ url, connected, note }) {
   const status = connected
     ? paint(CODES.green, "UP  ")
     : paint(CODES.yellow, "DOWN");
-  const note = connected ? "reconnected" : "disconnected — auto-reconnecting in the background";
   console.log(`${timestamp()} ${status} ${" ".repeat(21)} relay ${url} ${note}`);
 }
 

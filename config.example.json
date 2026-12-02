@@ -15,17 +15,22 @@
     "reply": 3921
   },
   "expirationSeconds": 900,
+  "relayHealth": {
+    "restartIfAllDownMinutes": 15
+  },
   "fulcrum": {
     "host": "127.0.0.1",
     "port": 50002,
     "tls": true,
-    "tlsRejectUnauthorized": true
+    "tlsRejectUnauthorized": true,
+    "requestTimeoutMs": 30000
   },
   "bitcoinCore": {
     "host": "127.0.0.1",
     "port": 8332,
     "user": "CHANGE_ME",
-    "password": "CHANGE_ME"
+    "password": "CHANGE_ME",
+    "requestTimeoutMs": 30000
   },
   "fee": {
     "confTargets": {
