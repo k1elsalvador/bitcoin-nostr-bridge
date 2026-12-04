@@ -135,6 +135,20 @@ Installs a `bitcoin-nostr-bridge.service` unit (auto-generated from
 `deploy/linux/bitcoin-nostr-bridge.service.template` with this checkout's actual paths), enables
 it, and starts it. Live log: `journalctl -u bitcoin-nostr-bridge -f`.
 
+To update an installed deployment later:
+
+```sh
+sudo ./deploy/linux/update-bridge.sh
+```
+
+It refuses to run over local changes, fast-forwards the checkout to `origin/main`, runs `npm ci`
+if the dependencies changed, restarts the service, prints its startup log, and finishes with
+`tools/diagnose.js`. The checkout's owner, the unit and its node binary are auto-detected; override
+with `BRIDGE_USER`, `BRIDGE_SERVICE`, `BRIDGE_NODE` or `BRIDGE_REF` (see the script header).
+`./deploy/linux/diagnose-bridge.sh [check|watch] [options]` runs `tools/diagnose.js` as the
+checkout's owner with the service's node binary — handy when the service runs under a dedicated
+account whose `config.json` you can't read yourself.
+
 ### Docker (optional, Linux hosts preferred)
 
 ```sh
